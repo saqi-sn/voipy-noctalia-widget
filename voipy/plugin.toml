@@ -1,0 +1,26 @@
+id = "voipy/voipy"
+name = "Voipy"
+version = "0.2.0"
+plugin_api = 43
+author = "voipy"
+icon = "phone"
+description = "A compact Baresip softphone with a dialer, recents, and SIP account setup."
+tags = ["sip", "voip"]
+dependencies = ["baresip", "python3", "python-gobject", "dbus-daemon"]
+
+[[widget]]
+id = "phone"
+entry = "widget.luau"
+
+[[panel]]
+id = "phone-panel"
+entry = "panel.luau"
+placement = "floating"
+open_near_click = true
+keyboard_focus = "exclusive"
+width = 352
+height = 512
+
+[[service]]
+id = "phone-service"
+entry = "service.luau"

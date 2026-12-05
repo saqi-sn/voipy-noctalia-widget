@@ -1,0 +1,343 @@
+
+"""Own a Baresip process and translate its private D-Bus events into UI state."""
+import fcntl
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import sysconfig
+import tempfile
+import time
+from pathlib import Path
+
+from gi.repository import Gio, GLib
+
+BUS = "com.github.Baresip"
+USER = r"[A-Za-z0-9_.+%~-]+"
+HOST = r"[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?"
+TARGET = rf"(?:sips?:)?[A-Za-z0-9_.+%~*#-]+(?:@{HOST}(?:;transport=(?:udp|tcp|tls))?)?"
+STAGES = {
+    "CALL_INCOMING": "Incoming call", "CALL_OUTGOING": "Calling…",
+    "CALL_RINGING": "Ringing…", "CALL_PROGRESS": "Connecting…",
+    "CALL_ANSWERED": "Connecting…", "CALL_ESTABLISHED": "In call",
+}
+
+
+def module_directory():
+    multiarch = sysconfig.get_config_var("MULTIARCH") or ""
+    for prefix in (Path("/usr/local"), Path("/usr")):
+        for lib in (prefix / "lib", prefix / "lib64", prefix / "lib" / multiarch):
+            directory = lib / "baresip" / "modules"
+            if (directory / "ctrl_dbus.so").is_file():
+                return directory
+    raise FileNotFoundError("Could not find the Baresip modules directory")
+
+
+def account_line(profile):
+    user, host = profile["user"], profile["host"]
+    auth, password, transport = profile["auth"], profile["password"], profile["transport"]
+    if not re.fullmatch(USER, user) or not re.fullmatch(HOST, host):
+        raise ValueError("Enter a SIP username and a server hostname or IPv4 address.")
+    if transport not in ("udp", "tcp", "tls") or (auth and not re.fullmatch(USER, auth)):
+        raise ValueError("Check the authentication username and transport.")
+    if password and not re.fullmatch(r'[^\s;\x00-\x1f\x7f]+', password):
+        raise ValueError("Baresip account passwords cannot contain spaces, control characters or semicolons.")
+    if max(map(len, (user, host, auth, password))) > 256:
+        raise ValueError("An account field is too long.")
+    return (f"<sip:{user}@{host};transport={transport}>;regint=300"
+            + (f";auth_user={auth}" if auth else "")
+            + (f";auth_pass={password}" if password else "") + "\n")
+
+
+def atomic_write(path, data):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def load_json(path, default):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def stop_process(process):
+    if process is not None and process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+class Bridge:
+    def __init__(self, directory, mailbox):
+        self.directory = directory
+        self.mailbox = mailbox
+        self.config = directory / "baresip"
+        self.config.mkdir(exist_ok=True, mode=0o700)
+        self.profile = load_json(directory / "account.json", {})
+        self.history = load_json(directory / "recents.json", [])
+        self.loop = GLib.MainLoop()
+        self.bus_dir = None
+        self.bus_process = self.sip_process = self.connection = None
+        self.subscription = None
+        self.owner_watch = None
+        self.owner = None
+        self.state = "Not configured"
+        self.detail = ""
+        self.call = {}
+        self.ack = ""
+        self.last_output = ""
+        self.last_publish = 0
+
+    def publish(self):
+        public_profile = {k: v for k, v in self.profile.items() if k != "password"}
+        output = json.dumps(dict(status=self.state, detail=self.detail, profile=public_profile,
+                                 call=self.call, history=self.history, ack=self.ack,
+                                 ready=bool(self.owner)))
+        now = time.monotonic()
+        if output != self.last_output or now - self.last_publish >= 3:
+            print(output, flush=True)
+            self.last_output = output
+            self.last_publish = now
+
+    def start_sip(self):
+        self.stop_sip()
+        self.state, self.detail = "Starting Baresip…", ""
+        self.publish()
+        try:
+            config = self.config / "config"
+            if not config.exists():
+                atomic_write(config, f"""module_path {module_directory()}
+sip_verify_server yes
+call_max_calls 1
+call_local_timeout 45
+audio_player pulse,default
+audio_source pulse,default
+audio_alert pulse,default
+module g711.so
+module auconv.so
+module auresamp.so
+module pulse.so
+module_app ctrl_dbus.so
+module_app account.so
+module_app menu.so
+ctrl_dbus_use session
+""")
+            atomic_write(self.config / "accounts", account_line(self.profile))
+            self.bus_dir = tempfile.TemporaryDirectory(prefix="voipy-")
+            self.bus_process = subprocess.Popen(
+                ["dbus-daemon", "--session", "--nofork", "--nopidfile", "--print-address=1",
+                 "--address=unix:tmpdir=" + self.bus_dir.name], stdout=subprocess.PIPE,
+                text=True, stderr=subprocess.DEVNULL)
+            assert self.bus_process.stdout is not None
+            with self.bus_process.stdout as stream:
+                address = stream.readline().strip()
+            self.connection = Gio.DBusConnection.new_for_address_sync(
+                address, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
+                Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+            self.subscription = self.connection.signal_subscribe(
+                BUS, BUS, "event", "/baresip", None, Gio.DBusSignalFlags.NONE, self.event)
+            self.owner_watch = Gio.bus_watch_name_on_connection(
+                self.connection, BUS, Gio.BusNameWatcherFlags.NONE,
+                self.appeared, self.vanished)
+            self.sip_process = subprocess.Popen(
+                ["baresip", "-c", "-f", str(self.config)], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env={**os.environ, "DBUS_SESSION_BUS_ADDRESS": address})
+            self.start_deadline = time.monotonic() + 8
+        except (OSError, ValueError, GLib.Error):
+            self.fail_start()
+
+    def fail_start(self):
+        self.stop_sip()
+        self.state = "Baresip unavailable"
+        self.detail = "Check that Baresip, its ctrl_dbus and pulse modules, and dbus-daemon are installed."
+        self.publish()
+
+    def stop_sip(self):
+        self.owner = None
+        self.call = {}
+        if self.owner_watch is not None:
+            Gio.bus_unwatch_name(self.owner_watch)
+            self.owner_watch = None
+        if self.connection is not None:
+            if self.subscription is not None:
+                self.connection.signal_unsubscribe(self.subscription)
+                self.subscription = None
+            try:
+                self.connection.close_sync(None)
+            except GLib.Error:
+                pass
+            self.connection = None
+        stop_process(self.sip_process)
+        stop_process(self.bus_process)
+        self.sip_process = self.bus_process = None
+        if self.bus_dir is not None:
+            self.bus_dir.cleanup()
+            self.bus_dir = None
+
+    def appeared(self, connection, _name, owner):
+        if connection == self.connection:
+            self.owner = owner
+            if self.state == "Starting Baresip…":
+                self.state = "Registering…"
+            self.publish()
+
+    def vanished(self, connection, _name):
+        if connection == self.connection and self.owner:
+            self.fail_start()
+
+    def event(self, connection, _sender, _path, _interface, _signal, payload):
+        if connection != self.connection:
+            return
+        _, event_type, body = payload.unpack()
+        try:
+            event = json.loads(body)
+        except ValueError:
+            return
+        if event_type == "REGISTER_OK":
+            self.state, self.detail = "Registered", ""
+        elif event_type == "REGISTER_FAIL":
+            self.state, self.detail = "Registration failed", "Check the server, credentials and transport."
+        elif event_type in STAGES and event.get("id"):
+            identity = event["id"]
+            if self.call.get("id", identity) != identity:
+                return
+            self.call.update(id=identity, stage=STAGES[event_type],
+                             target=event.get("peeruri", "Unknown caller")[:256],
+                             direction=event.get("direction", "outgoing"))
+            if event_type == "CALL_ESTABLISHED":
+                self.call["connected"] = True
+        elif event_type == "CALL_CLOSED" and event.get("id") == self.call.get("id") and self.call:
+            target = self.call["target"]
+            direction = self.call["direction"]
+            outcome = "Completed" if self.call.get("connected") else (
+                "Missed" if direction == "incoming" and not self.call.get("declined") else
+                "Declined" if self.call.get("declined") else "Not connected")
+            self.call = {}
+            self.history = [dict(target=target, direction=direction, outcome=outcome,
+                                 time=int(time.time())), *self.history[:29]]
+            self.save_history()
+        else:
+            return
+        self.publish()
+
+    def save_history(self):
+        try:
+            atomic_write(self.directory / "recents.json", json.dumps(self.history))
+        except OSError:
+            self.detail = "Could not save call history."
+
+    def invoke(self, command):
+        if not self.owner or self.connection is None:
+            raise ValueError("Baresip is not ready.")
+        return self.connection.call_sync(self.owner, "/baresip", BUS, "invoke",
+                                         GLib.Variant("(s)", (command,)), None,
+                                         Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+
+    def perform(self, request):
+        action = request["action"]
+        if action in ("save", "retry"):
+            if self.call:
+                raise ValueError("End the current call before reconnecting.")
+            if action == "save":
+                profile = request["profile"]
+                if not profile.get("password") and profile["user"] == self.profile.get("user") and profile["host"] == self.profile.get("host"):
+                    profile["password"] = self.profile.get("password", "")
+                account_line(profile)
+                atomic_write(self.directory / "account.json", json.dumps(profile))
+                self.profile = profile
+            if self.profile:
+                self.start_sip()
+        elif action == "clear":
+            self.history = []
+            self.save_history()
+        elif action == "dial":
+            target = request["target"].strip()
+            if self.call or self.state != "Registered":
+                raise ValueError("Register your account before dialing, and only place one call at a time.")
+            if len(target) > 256 or not re.fullmatch(TARGET, target):
+                raise ValueError("Enter a phone number, extension, or SIP address.")
+            response = self.invoke("dial " + target)
+
+            if not response.strip().startswith("call uri:") or "failed" in response:
+                raise ValueError("Baresip could not place the call.")
+        elif action in ("accept", "hangup", "mute", "dtmf"):
+            if not self.call or request.get("callId") != self.call["id"]:
+                raise ValueError("That call has already ended.")
+            if action == "hangup":
+                if self.call["stage"] == "Incoming call":
+                    self.call["declined"] = True
+                self.invoke("hangup")
+            elif action == "accept" and self.call["stage"] == "Incoming call":
+                self.invoke("accept")
+            elif action == "mute" and self.call.get("connected"):
+                muted = not self.call.get("muted")
+                response = self.invoke("mute " + ("yes" if muted else "no"))
+                if ("call muted" if muted else "call un-muted") not in response:
+                    raise ValueError("Baresip could not change microphone mute.")
+                self.call["muted"] = muted
+            elif action == "dtmf" and self.call.get("connected") and re.fullmatch(r"[0-9*#]", request.get("digit", "")):
+                self.invoke("sndcode " + request["digit"])
+        else:
+            raise ValueError("Unknown phone action.")
+
+    def poll(self):
+        if self.sip_process is not None and (self.sip_process.poll() is not None or
+                (not self.owner and time.monotonic() > self.start_deadline)):
+            self.fail_start()
+        if self.mailbox.exists():
+            request = load_json(self.mailbox, {})
+            self.mailbox.unlink(missing_ok=True)
+            if isinstance(request, dict) and "id" in request:
+                self.detail = ""
+                try:
+                    self.perform(request)
+                except (KeyError, TypeError, OSError, GLib.Error):
+                    self.detail = "Could not complete the phone action."
+                except ValueError as exc:
+                    self.detail = str(exc)
+                self.ack = request["id"]
+                self.publish()
+        if time.monotonic() - self.last_publish >= 3:
+            self.publish()
+        return GLib.SOURCE_CONTINUE
+
+    def run(self):
+        self.mailbox.unlink(missing_ok=True)
+        try:
+            from gi.repository import GLibUnix
+            signal_add = GLibUnix.signal_add
+        except ImportError:
+            signal_add = GLib.unix_signal_add
+        signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.loop.quit)
+        signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self.loop.quit)
+        try:
+            if self.profile:
+                self.start_sip()
+            self.publish()
+            GLib.timeout_add(125, self.poll)
+            self.loop.run()
+        finally:
+            self.mailbox.unlink(missing_ok=True)
+            self.stop_sip()
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    directory, mailbox = map(Path, sys.argv[1:])
+    with (directory / "bridge.lock").open("a") as lock:
+        # A hot reload starts the new stream while the old child is still exiting.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        Bridge(directory, mailbox).run()

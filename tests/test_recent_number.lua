@@ -1,0 +1,10 @@
+local recentNumber = dofile("voipy/recent_number.luau")
+
+assert(recentNumber("sip:+15551234567@pbx.example:5060;transport=tcp") == "+15551234567")
+assert(recentNumber('"Caller" <SIPS:0123@pbx.example>') == "0123")
+assert(recentNumber("sip:*123%23@pbx.example;user=phone") == "*123#")
+assert(recentNumber("tel:+1 (555) 123-4567;phone-context=example.org") == "+15551234567")
+assert(recentNumber("4321") == "4321")
+assert(recentNumber("sip:alice2@pbx.example") == nil)
+assert(recentNumber("sip:192.0.2.10") == nil)
+assert(recentNumber("Unknown caller") == nil)
