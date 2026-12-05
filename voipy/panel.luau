@@ -95,6 +95,11 @@ local function dialer(call, busy)
             send("hangup", { callId = call.id })
         end, { glyph = "phone-off", variant = "destructive", flexGrow = 1, enabled = not busy }))
         table.insert(rows, ui.row({ gap = 6 }, controls))
+        if connected then
+            table.insert(rows, button(call.recording and "Stop recording" or "Record call", function()
+                send("record", { callId = call.id })
+            end, { variant = call.recording and "destructive" or "secondary", enabled = not busy }))
+        end
     end
     return ui.column({ key = "dialer", gap = 7 }, rows)
 end
@@ -194,7 +199,7 @@ render = function()
     }
     if call.id then
         table.insert(items, ui.column({ padding = 8, gap = 3, radius = 8, fill = "primary_container" }, {
-            label(call.stage, 13, "on_primary_container", "bold"),
+            label(call.stage .. (call.recording and " · Recording" or ""), 13, "on_primary_container", "bold"),
             label(call.target, 12, "on_primary_container"),
         }))
     end
@@ -202,6 +207,8 @@ render = function()
         table.insert(items, ui.label({ text = linkError, fontSize = 12, color = "error", maxLines = 3 }))
     elseif state.detail and state.detail ~= "" then
         table.insert(items, ui.label({ text = state.detail, fontSize = 12, color = "error", maxLines = 3 }))
+    elseif state.notice and state.notice ~= "" then
+        table.insert(items, ui.label({ text = state.notice, fontSize = 12, color = "on_surface_variant", maxLines = 2 }))
     elseif not call.id and state.status == "Not configured" and tab ~= "Account" then
         table.insert(items, label("Add your SIP account to get started.", 12, "on_surface_variant"))
     end

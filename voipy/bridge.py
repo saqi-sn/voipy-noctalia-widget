@@ -15,6 +15,8 @@ from pathlib import Path
 from gi.repository import Gio, GLib
 
 BUS = "com.github.Baresip"
+PLUGIN_DIR = Path(__file__).resolve().parent
+RECORD_MODULE = "voipy_record.so"
 USER = r"[A-Za-z0-9_.+%~-]+"
 HOST = r"[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?"
 TARGET = rf"(?:sips?:)?[A-Za-z0-9_.+%~*#-]+(?:@{HOST}(?:;transport=(?:udp|tcp|tls))?)?"
@@ -49,6 +51,16 @@ def account_line(profile):
     return (f"<sip:{user}@{host};transport={transport}>;regint=300"
             + (f";auth_user={auth}" if auth else "")
             + (f";auth_pass={password}" if password else "") + "\n")
+
+
+def recordings_directory():
+    try:
+        downloads = Path(subprocess.check_output(["xdg-user-dir", "DOWNLOAD"], text=True, timeout=1).strip())
+    except (OSError, subprocess.SubprocessError):
+        downloads = Path.home() / "Downloads"
+    if not downloads.is_absolute() or downloads == Path.home():
+        downloads = Path.home() / "Downloads"
+    return downloads / "voipy-recordings"
 
 
 def atomic_write(path, data):
@@ -96,6 +108,8 @@ class Bridge:
         self.state = "Not configured"
         self.detail = ""
         self.call = {}
+        self.recording = None
+        self.notice = ""
         self.ack = ""
         self.last_output = ""
         self.last_publish = 0
@@ -104,7 +118,7 @@ class Bridge:
         public_profile = {k: v for k, v in self.profile.items() if k != "password"}
         output = json.dumps(dict(status=self.state, detail=self.detail, profile=public_profile,
                                  call=self.call, history=self.history, ack=self.ack,
-                                 ready=bool(self.owner)))
+                                 ready=bool(self.owner), notice=self.notice))
         now = time.monotonic()
         if output != self.last_output or now - self.last_publish >= 3:
             print(output, flush=True)
@@ -151,8 +165,11 @@ ctrl_dbus_use session
             self.owner_watch = Gio.bus_watch_name_on_connection(
                 self.connection, BUS, Gio.BusNameWatcherFlags.NONE,
                 self.appeared, self.vanished)
+            command = ["baresip", "-c", "-f", str(self.config.resolve())]
+            if (PLUGIN_DIR / RECORD_MODULE).is_file():
+                command += ["-m", RECORD_MODULE]
             self.sip_process = subprocess.Popen(
-                ["baresip", "-c", "-f", str(self.config)], stdin=subprocess.DEVNULL,
+                command, cwd=PLUGIN_DIR, stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 env={**os.environ, "DBUS_SESSION_BUS_ADDRESS": address})
             self.start_deadline = time.monotonic() + 8
@@ -166,6 +183,8 @@ ctrl_dbus_use session
         self.publish()
 
     def stop_sip(self):
+        if self.recording is not None:
+            self.check_recording(stop=True, ended=True)
         self.owner = None
         self.call = {}
         if self.owner_watch is not None:
@@ -220,6 +239,8 @@ ctrl_dbus_use session
             if event_type == "CALL_ESTABLISHED":
                 self.call["connected"] = True
         elif event_type == "CALL_CLOSED" and event.get("id") == self.call.get("id") and self.call:
+            if self.recording is not None:
+                self.check_recording(ended=True)
             target = self.call["target"]
             direction = self.call["direction"]
             outcome = "Completed" if self.call.get("connected") else (
@@ -245,6 +266,59 @@ ctrl_dbus_use session
         return self.connection.call_sync(self.owner, "/baresip", BUS, "invoke",
                                          GLib.Variant("(s)", (command,)), None,
                                          Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+
+    def start_recording(self):
+        if not (PLUGIN_DIR / RECORD_MODULE).is_file():
+            raise ValueError("Recording module is not installed. See the Voipy README.")
+        parent = recordings_directory()
+        try:
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path = Path(tempfile.mkdtemp(prefix=time.strftime("%Y-%m-%d_%H-%M-%S_"), dir=parent))
+        except OSError as exc:
+            raise ValueError("Could not create a folder in Downloads/voipy-recordings.") from exc
+        try:
+            response = self.invoke("voipy_record_start " + str(path)).strip()
+            if response != "recording":
+                raise ValueError("Could not start recording. Check the Voipy recording module.")
+        except GLib.Error:
+            # A timeout does not tell us whether Baresip executed the command.
+            self.detail = "Could not confirm recording started. Press Stop recording to make sure it stops."
+        except ValueError:
+            path.rmdir()
+            raise
+        self.recording = path
+        self.call["recording"] = True
+        self.recording_check_at = time.monotonic() + 1
+        self.notice = ""
+
+    def check_recording(self, *, stop=False, ended=False):
+        if self.recording is None:
+            return
+        self.recording_check_at = time.monotonic() + 1
+        try:
+            result = self.invoke("voipy_record_stop" if stop else "voipy_record_status").strip()
+        except (ValueError, GLib.Error):
+            result = "unknown"
+        if result in ("saved", "partial", "empty", "error") or ended:
+            self.report_recording(result)
+        elif stop:
+            self.detail = "Stop was not confirmed. Try again or end the call."
+
+    def report_recording(self, result):
+        path = self.recording
+        self.recording = None
+        self.call.pop("recording", None)
+        if result in ("saved", "partial"):
+            prefix = "Recording saved" if result == "saved" else "Partial recording saved"
+            self.notice = f"{prefix}: {path.parent.name}/{path.name}"
+        elif result in ("empty", "error"):
+            try:
+                path.rmdir()
+            except OSError:
+                pass
+            self.detail = "No call audio could be saved."
+        else:
+            self.detail = "Could not confirm that the recording finished. Check Downloads/voipy-recordings."
 
     def perform(self, request):
         action = request["action"]
@@ -273,10 +347,17 @@ ctrl_dbus_use session
 
             if not response.strip().startswith("call uri:") or "failed" in response:
                 raise ValueError("Baresip could not place the call.")
-        elif action in ("accept", "hangup", "mute", "dtmf"):
+        elif action in ("accept", "hangup", "mute", "dtmf", "record"):
             if not self.call or request.get("callId") != self.call["id"]:
                 raise ValueError("That call has already ended.")
-            if action == "hangup":
+            if action == "record":
+                if self.recording is not None:
+                    self.check_recording(stop=True)
+                elif self.call.get("connected"):
+                    self.start_recording()
+                else:
+                    raise ValueError("Wait for the call to connect before recording.")
+            elif action == "hangup":
                 if self.call["stage"] == "Incoming call":
                     self.call["declined"] = True
                 self.invoke("hangup")
@@ -310,6 +391,9 @@ ctrl_dbus_use session
                     self.detail = str(exc)
                 self.ack = request["id"]
                 self.publish()
+        if self.recording is not None and time.monotonic() >= self.recording_check_at:
+            self.check_recording()
+            self.publish()
         if time.monotonic() - self.last_publish >= 3:
             self.publish()
         return GLib.SOURCE_CONTINUE

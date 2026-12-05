@@ -1,12 +1,15 @@
 import json
 import os
+import re
 import selectors
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import wave
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -15,6 +18,13 @@ BRIDGE = Path(__file__).resolve().parents[1] / "voipy" / "bridge.py"
 
 class BridgeTest(unittest.TestCase):
     def test_registration_call_controls_and_history(self):
+        self.run_call_test()
+
+    @unittest.skipUnless(BRIDGE.with_name("voipy_record.so").is_file(), "Build the recording module first")
+    def test_two_way_recording_manual_stop_and_hangup(self):
+        self.run_call_test(record=True)
+
+    def run_call_test(self, record=False):
         with ExitStack() as stack:
             directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
             peer = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
@@ -30,8 +40,41 @@ class BridgeTest(unittest.TestCase):
             port = peer.getsockname()[1]
             mailbox = directory / "request.json"
 
+            env = dict(os.environ)
+            if record:
+                from importlib.util import module_from_spec, spec_from_file_location
+
+                spec = spec_from_file_location("voipy_bridge", BRIDGE)
+                bridge = module_from_spec(spec)
+                spec.loader.exec_module(bridge)
+                modules = bridge.module_directory()
+                if not (modules / "ausine.so").is_file():
+                    self.skipTest("Baresip ausine module is needed for deterministic audio")
+                config = directory / "baresip"
+                config.mkdir()
+                (config / "config").write_text(f"""module_path {modules}
+call_max_calls 1
+audio_source ausine,440
+module ausine.so
+module g711.so
+module_app ctrl_dbus.so
+module_app account.so
+module_app menu.so
+ctrl_dbus_use session
+""")
+                xdg = directory / "xdg-user-dir"
+                xdg.write_text("#!/bin/sh\nprintf '%s\\n' \"$VOIPY_TEST_DOWNLOADS\"\n")
+                xdg.chmod(0o700)
+                # Include spaces to verify that the D-Bus command preserves the path.
+                downloads = directory / "Test Downloads"
+                env.update(PATH=f"{directory}:{env['PATH']}", VOIPY_TEST_DOWNLOADS=str(downloads))
+                rtp = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                rtp.bind((address, 0))
+                rtp.settimeout(4)
+
             process = stack.enter_context(subprocess.Popen(
-                [sys.executable, "-B", str(BRIDGE), str(directory), str(mailbox)], stdout=subprocess.PIPE))
+                [sys.executable, "-B", str(BRIDGE), str(directory), str(mailbox)],
+                stdout=subprocess.PIPE, env=env))
             stack.callback(self.stop, process)
             selector = stack.enter_context(selectors.DefaultSelector())
             assert process.stdout is not None
@@ -104,8 +147,58 @@ class BridgeTest(unittest.TestCase):
                 if wire.startswith(b"INVITE "):
                     self.assertIn(f"sip:bob@{address}:{port}".encode(), wire.splitlines()[0])
                     break
-            request("5", "hangup", callId=calling["call"]["id"])
-            ended = wait_state(lambda state: state["ack"] == "5" and not state["call"])
+            if record:
+                invite = wire.decode()
+                headers = dict(line.split(":", 1) for line in invite.split("\r\n\r\n", 1)[0].splitlines()[1:])
+                media_port = int(re.search(r"^m=audio (\d+) ", invite, re.MULTILINE)[1])
+                sdp = (f"v=0\r\no=peer 2 2 IN IP4 {address}\r\ns=Local test\r\nc=IN IP4 {address}\r\n"
+                       f"t=0 0\r\nm=audio {rtp.getsockname()[1]} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n")
+                peer.sendto(("SIP/2.0 200 OK\r\n" + "".join(
+                    f"{name}:{headers[name]}\r\n" for name in ("Via", "From", "Call-ID", "CSeq"))
+                    + f"To:{headers['To']};tag=callee\r\nContact: <sip:bob@{address}:{port}>\r\n"
+                    + f"Content-Type: application/sdp\r\nContent-Length: {len(sdp)}\r\n\r\n{sdp}").encode(), client)
+                connected = wait_state(lambda state: state["call"].get("connected"))
+                call_id = connected["call"]["id"]
+                self.assertTrue(rtp.recv(2048), "Baresip should send ausine audio")
+                sequence = 0
+
+                def send_audio():
+                    nonlocal sequence
+                    for _ in range(25):
+                        packet = struct.pack("!BBHII", 0x80, 0, sequence, sequence * 160, 1234)
+                        rtp.sendto(packet + bytes([0xA0, 0x26]) * 80, (address, media_port))
+                        sequence += 1
+                        time.sleep(0.02)
+
+                send_audio()
+                recordings = downloads / "voipy-recordings"
+                self.assertFalse(recordings.exists())
+                for take in (1, 2):
+                    start = f"start-{take}"
+                    request(start, "record", callId=call_id)
+                    state = wait_state(lambda state: state["ack"] == start)
+                    self.assertTrue(state["call"].get("recording"), state)
+                    send_audio()
+                    stop = f"stop-{take}"
+                    request(stop, "record" if take == 1 else "hangup", callId=call_id)
+                    state = wait_state(lambda state: state["ack"] == stop and not state["call"].get("recording"))
+                    self.assertEqual(bool(state["call"].get("connected")), take == 1, state)
+                    self.assertTrue(state["notice"].startswith("Recording saved:"), state)
+                    folder = downloads / state["notice"].partition(": ")[2]
+                    self.assertEqual(folder.parent, recordings)
+                    self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+                    self.assertEqual(sorted(p.name for p in folder.iterdir()), ["local.wav", "remote.wav"])
+                    for wav in folder.iterdir():
+                        self.assertEqual(wav.stat().st_mode & 0o777, 0o600)
+                        with wave.open(str(wav)) as audio:
+                            self.assertEqual((audio.getframerate(), audio.getnchannels(), audio.getsampwidth()), (8000, 1, 2))
+                            self.assertGreater(audio.getnframes(), 1000)
+                            self.assertGreater(len(set(audio.readframes(audio.getnframes()))), 2)
+                self.assertEqual(len(list(recordings.iterdir())), 2)
+                ended = state
+            else:
+                request("5", "hangup", callId=calling["call"]["id"])
+                ended = wait_state(lambda state: state["ack"] == "5" and not state["call"])
             self.assertEqual(ended["history"][0]["direction"], "outgoing")
             request("6", "clear")
             self.assertEqual(wait_state(lambda state: state["ack"] == "6")["history"], [])

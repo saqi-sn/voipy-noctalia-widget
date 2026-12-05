@@ -28,6 +28,21 @@ noctalia msg panel-toggle voipy/voipy:phone-panel
 
 Enter your provider’s details under **Account**, choose **Save & connect**, and wait for **Registered** before dialing. A blank password keeps the existing one when the SIP username and server are unchanged. TLS protects SIP signaling when supported by the server; Voipy does not configure encrypted call media.
 
+## Record a call
+
+Recording is optional. Before installing, build the module with a C compiler, `pkg-config`, libsndfile development files, and Baresip and libre development files matching your installed Baresip (tested with 4.6.0):
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -Werror -shared -fPIC -pthread \
+  $(pkg-config --cflags libbaresip libre sndfile) \
+  -o voipy/voipy_record.so voipy/voipy_record.c \
+  $(pkg-config --libs libbaresip libre sndfile)
+```
+
+Install as above, including the built `voipy_record.so`, and reload the plugin when no call is active. Rebuild the module if you upgrade Baresip or libre. Calls work without the module, but recording does not.
+
+Once connected, press **Record call** in the Dialer. Press **Stop recording** to save without hanging up, or end the call to save automatically. Each take goes into a separate private folder under `~/Downloads/voipy-recordings` (or your configured XDG Downloads folder). `local.wav` contains the outgoing call audio and `remote.wav` the incoming audio. No audio is recorded before you press **Record call**. Get any required consent before recording.
+
 ## Open `tel:` links
 
 To make Voipy the default handler for phone links, install the desktop entry as your user:
@@ -63,4 +78,4 @@ python3 -B -m unittest discover -s tests -v
 lua tests/test_recent_number.lua
 ```
 
-The integration test uses a SIP peer on the same machine; it does not verify real-provider compatibility or microphone and speaker audio.
+The integration tests use a SIP peer on the same machine. The recording test requires the built recording module and Baresip’s `ausine` module; it checks both WAV tracks, manual stop, and finalization on hang-up. It does not verify real-provider compatibility or microphone and speaker audio.
