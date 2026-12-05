@@ -1,6 +1,6 @@
 id = "voipy/voipy"
 name = "Voipy"
-version = "0.3.0"
+version = "0.3.1"
 plugin_api = 43
 author = "voipy"
 icon = "phone"
@@ -17,6 +17,7 @@ id = "phone-panel"
 entry = "panel.luau"
 placement = "floating"
 open_near_click = true
+dismiss_on_outside_click = true
 keyboard_focus = "exclusive"
 width = 352
 height = 512
