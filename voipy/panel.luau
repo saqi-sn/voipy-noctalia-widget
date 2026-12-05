@@ -1,8 +1,9 @@
-local recentNumber = require("./recent_number.luau")
+local numbers = require("./recent_number.luau")
 local state = noctalia.state.get("phone") or {}
 local tab = "Dialer"
 local opened = false
 local target = ""
+local linkError
 local revision = 0
 local draft = {}
 local confirmingClear = false
@@ -39,6 +40,7 @@ local function selectTab(value)
 end
 
 local function setTarget(value)
+    linkError = nil
     revision += 1
     target = value
     render()
@@ -57,7 +59,10 @@ local function dialer(call, busy)
         ui.row({ gap = 6 }, {
             ui.input({ key = "target-" .. revision, value = target, placeholder = "Number or SIP address",
                 flexGrow = 1, focus = not active, enabled = not active,
-                onChange = function(value) target = value end,
+                onChange = function(value)
+                                    target = value
+                                    if linkError then linkError = nil; render() end
+                                end,
                 onSubmit = function(value) target = value; dial() end }),
             button(nil, function()
                 setTarget(string.sub(target, 1, (utf8.offset(target, -1) or 1) - 1))
@@ -99,7 +104,7 @@ local function recents(busy)
     for index, entry in ipairs(state.history or {}) do
         local direction = entry.direction == "incoming" and "Incoming" or "Outgoing"
         local when = noctalia.formatTime("%b %d · %H:%M", entry.time)
-        local number = recentNumber(entry.target)
+        local number = numbers.fromRecent(entry.target)
         table.insert(rows, ui.row({ key = "recent-" .. index, gap = 8, padding = 8,
             align = "center", radius = 8, fill = "surface_container" }, {
             ui.glyph({ name = entry.direction == "incoming" and "phone-incoming" or "phone-outgoing", size = 17 }),
@@ -193,7 +198,9 @@ render = function()
             label(call.target, 12, "on_primary_container"),
         }))
     end
-    if state.detail and state.detail ~= "" then
+    if linkError then
+        table.insert(items, ui.label({ text = linkError, fontSize = 12, color = "error", maxLines = 3 }))
+    elseif state.detail and state.detail ~= "" then
         table.insert(items, ui.label({ text = state.detail, fontSize = 12, color = "error", maxLines = 3 }))
     elseif not call.id and state.status == "Not configured" and tab ~= "Account" then
         table.insert(items, label("Add your SIP account to get started.", 12, "on_surface_variant"))
@@ -202,9 +209,18 @@ render = function()
     panel.render(ui.column({ gap = 9, flexGrow = 1 }, items))
 end
 
-function onOpen()
+function onOpen(context)
     state = noctalia.state.get("phone") or {}
     opened = true
+    linkError = nil
+    if type(context) == "string" and context:match("^[Tt][Ee][Ll]:") then
+        local number = numbers.fromTel(context)
+        target = number or ""
+        revision += 1
+        if not number then linkError = "Unsupported phone link. Enter the number manually." end
+        selectTab("Dialer")
+        return
+    end
     selectTab(((state.call or {}).id or (state.profile or {}).user) and "Dialer" or "Account")
 end
 

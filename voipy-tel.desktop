@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Voipy
+Comment=Open phone links in the Voipy dialer
+Exec=noctalia msg panel-open voipy/voipy:phone-panel %u
+TryExec=noctalia
+Icon=call-start
+NoDisplay=true
+Terminal=false
+MimeType=x-scheme-handler/tel;

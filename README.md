@@ -28,6 +28,19 @@ noctalia msg panel-toggle voipy/voipy:phone-panel
 
 Enter your provider’s details under **Account**, choose **Save & connect**, and wait for **Registered** before dialing. A blank password keeps the existing one when the SIP username and server are unchanged. TLS protects SIP signaling when supported by the server; Voipy does not configure encrypted call media.
 
+## Open `tel:` links
+
+To make Voipy the default handler for phone links, install the desktop entry as your user:
+
+```sh
+applications="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+mkdir -p "$applications"
+install -m 644 voipy-tel.desktop "$applications/voipy-tel.desktop"
+xdg-mime default voipy-tel.desktop x-scheme-handler/tel
+```
+
+Clicking a `tel:` link fills the dialer without calling automatically. Basic numbers such as `tel:+1-202-555-0142` are supported; links with parameters such as `;ext=` or `;phone-context=` require manual entry. To switch back, run `xdg-mime default <previous-app.desktop> x-scheme-handler/tel` with the previous handler’s desktop ID.
+
 ## Panel placement and keyboard shortcut
 
 Right-click the Voipy bar icon, or go to **Settings → Plugins → Voipy → gear**. Set **Placement** to **Floating**, then select a fixed **Position** to pin the popup to a screen edge or corner. For placement near the bar click instead, set **Position** to **Auto** and turn on **Open Near Click**. The popup does not follow the cursor after opening; shortcut opens use the shell’s normal panel placement, not the mouse coordinates. **Layer → Overlay** puts the floating panel above fullscreen windows if you need that.
