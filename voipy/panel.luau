@@ -122,7 +122,7 @@ local function recents(busy)
             align = "center", radius = 8, fill = "surface_container" }, {
             ui.glyph({ name = entry.direction == "incoming" and "phone-incoming" or "phone-outgoing", size = 17 }),
             ui.column({ gap = 3, flexGrow = 1 }, {
-                label(entry.target, 13, "on_surface", "semibold"),
+                label(number or "Unknown number", 13, "on_surface", "semibold"),
                 label(direction .. " · " .. entry.outcome .. " · " .. when, 11, "on_surface_variant"),
             }),
             button(nil, function()
