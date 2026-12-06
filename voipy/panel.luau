@@ -7,6 +7,9 @@ local linkError
 local revision = 0
 local draft = {}
 local confirmingClear = false
+local confirmUpload
+local transcriptionDraft = {}
+local showApiSettings = false
 local render
 
 local function send(action, fields)
@@ -31,7 +34,12 @@ end
 local function selectTab(value)
     tab = value
     confirmingClear = false
-    if value == "Account" then
+    confirmUpload = nil
+    if value == "Text" then
+        showApiSettings = false
+        local settings = state.transcription or {}
+        transcriptionDraft = { endpoint = settings.endpoint or "", model = settings.model or "whisper-1", key = "" }
+    elseif value == "Account" then
         local profile = state.profile or {}
         draft = { user = profile.user or "", host = profile.host or "", auth = profile.auth or "",
                   password = "", transport = profile.transport or "udp" }
@@ -176,12 +184,89 @@ local function account(call, busy)
     })
 end
 
+local function transcripts(busy)
+    local settings = state.transcription or {}
+    local running = state.transcribing ~= nil
+    local rows = {}
+    if state.transcriptStatus and state.transcriptStatus ~= "" then
+        table.insert(rows, ui.label({ text = state.transcriptStatus, fontSize = 12, maxLines = 3,
+            color = state.transcriptError and "error" or "on_surface_variant" }))
+    end
+    table.insert(rows, button(showApiSettings and "Back to recordings" or "API settings", function()
+        showApiSettings = not showApiSettings
+        confirmUpload = nil
+        render()
+    end, { variant = "ghost" }))
+    if not showApiSettings then
+        if #(state.recordings or {}) == 0 then
+            table.insert(rows, label("No saved recordings yet", 13, "on_surface_variant"))
+        end
+        for _, take in ipairs(state.recordings or {}) do
+            local function request(backend)
+                confirmUpload = nil
+                send("transcribe", { take = take.id, backend = backend,
+                    confirmedEndpoint = backend == "api" and settings.endpoint or nil })
+                render()
+            end
+            local children = {
+                label(take.id:sub(1, 19):gsub("_", "  "), 13, "on_surface", "semibold"),
+                label(state.transcribing == take.id and "Working…" or take.transcript and "transcript.txt saved" or "No transcript", 11, "on_surface_variant"),
+            }
+            if take.number then
+                table.insert(children, 2, label(take.number == "unknown-number" and "Unknown number" or take.number,
+                    12, "on_surface_variant"))
+            end
+            if confirmUpload == take.id then
+                table.insert(children, ui.label({ text = "Send both available audio tracks to " .. settings.endpoint .. "?",
+                    fontSize = 12, maxLines = 4, color = "on_surface_variant" }))
+                table.insert(children, ui.row({ gap = 6 }, {
+                    button("Cancel", function() confirmUpload = nil; render() end),
+                    button("Upload & transcribe", function() request("api") end,
+                        { variant = "primary", enabled = not busy and not running }),
+                }))
+            else
+                table.insert(children, ui.row({ gap = 6 }, {
+                    button("Whisper Small", function() request("local") end, { enabled = not busy and not running }),
+                    button("Use API…", function() confirmUpload = take.id; render() end,
+                        { enabled = not busy and not running and (settings.endpoint or "") ~= "" }),
+                }))
+            end
+            table.insert(rows, ui.column({ key = take.id, gap = 4, padding = 7, radius = 8, fill = "surface_container" }, children))
+        end
+        return ui.scroll({ key = "transcripts", flexGrow = 1, gap = 7 }, rows)
+    end
+    table.insert(rows, label("OpenAI-compatible API", 14, "on_surface", "bold"))
+    local function field(key, title, placeholder, masked)
+        return ui.column({ gap = 3 }, {
+            label(title, 12, "on_surface_variant"),
+            ui.input({ key = "transcript-" .. key, value = transcriptionDraft[key], placeholder = placeholder,
+                password = masked, controlSize = "sm", onChange = function(value) transcriptionDraft[key] = value end }),
+        })
+    end
+    table.insert(rows, field("endpoint", "API base URL · optional", "https://api.openai.com/v1"))
+    table.insert(rows, field("model", "Audio model", "whisper-1"))
+    table.insert(rows, field("key", "API key · optional", settings.hasKey and "Leave blank to keep saved key" or "No key saved", true))
+    local function save(clearKey)
+        local values = table.clone(transcriptionDraft)
+        values.clearKey = clearKey
+        transcriptionDraft.key = ""
+        confirmUpload = nil
+        send("save_transcription", { settings = values })
+        render()
+    end
+    table.insert(rows, ui.row({ gap = 6 }, {
+        button("Save API settings", function() save(false) end, { enabled = not busy and not running }),
+        button("Forget key", function() save(true) end, { enabled = settings.hasKey and not busy and not running }),
+    }))
+    return ui.scroll({ key = "transcript-settings", flexGrow = 1, gap = 7 }, rows)
+end
+
 render = function()
     if not opened then return end
     local call = state.call or {}
     local busy = state.pending or not state.available
     local tabs = {}
-    for _, name in ipairs({"Dialer", "Recents", "Account"}) do
+    for _, name in ipairs({"Dialer", "Recents", "Text", "Account"}) do
         table.insert(tabs, button(name, function() selectTab(name) end,
             { flexGrow = 1, selected = tab == name, variant = tab == name and "secondary" or "ghost" }))
     end
@@ -212,7 +297,8 @@ render = function()
     elseif not call.id and state.status == "Not configured" and tab ~= "Account" then
         table.insert(items, label("Add your SIP account to get started.", 12, "on_surface_variant"))
     end
-    table.insert(items, tab == "Dialer" and dialer(call, busy) or tab == "Recents" and recents(busy) or account(call, busy))
+    table.insert(items, tab == "Dialer" and dialer(call, busy) or tab == "Recents" and recents(busy)
+        or tab == "Text" and transcripts(busy) or account(call, busy))
     panel.render(ui.column({ gap = 9, flexGrow = 1 }, items))
 end
 
@@ -234,6 +320,7 @@ end
 function onClose()
     opened = false
     draft = {}
+    transcriptionDraft = {}
 end
 
 noctalia.state.watch("phone", function(value)

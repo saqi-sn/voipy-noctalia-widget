@@ -46,7 +46,11 @@ class BridgeTest(unittest.TestCase):
 
                 spec = spec_from_file_location("voipy_bridge", BRIDGE)
                 bridge = module_from_spec(spec)
-                spec.loader.exec_module(bridge)
+                sys.path.insert(0, str(BRIDGE.parent))
+                try:
+                    spec.loader.exec_module(bridge)
+                finally:
+                    sys.path.pop(0)
                 modules = bridge.module_directory()
                 if not (modules / "ausine.so").is_file():
                     self.skipTest("Baresip ausine module is needed for deterministic audio")
@@ -139,13 +143,14 @@ ctrl_dbus_use session
             ended = wait_state(lambda state: state["ack"] == "3" and not state["call"])
             self.assertEqual(ended["history"][0]["outcome"], "Declined")
             self.assertEqual(json.loads((directory / "recents.json").read_text()), ended["history"])
-            request("4", "dial", target=f"sip:bob@{address}:{port}")
+            target = f"sip:{'+12025550142' if record else 'bob'}@{address}:{port}"
+            request("4", "dial", target=target)
             calling = wait_state(lambda state: state["call"].get("stage") == "Calling…")
             self.assertEqual(calling["call"]["direction"], "outgoing")
             while True:
                 wire, _ = peer.recvfrom(65536)
                 if wire.startswith(b"INVITE "):
-                    self.assertIn(f"sip:bob@{address}:{port}".encode(), wire.splitlines()[0])
+                    self.assertIn(target.encode(), wire.splitlines()[0])
                     break
             if record:
                 invite = wire.decode()
@@ -187,7 +192,10 @@ ctrl_dbus_use session
                     folder = downloads / state["notice"].partition(": ")[2]
                     self.assertEqual(folder.parent, recordings)
                     self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
-                    self.assertEqual(sorted(p.name for p in folder.iterdir()), ["local.wav", "remote.wav"])
+                    self.assertRegex(folder.name, r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_\+12025550142_[a-z0-9_]{8}$")
+                    self.assertEqual(state["recordings"][0]["number"], "+12025550142")
+                    self.assertEqual(sorted(p.name for p in folder.iterdir()),
+                                     [f"{folder.name}_local.wav", f"{folder.name}_remote.wav"])
                     for wav in folder.iterdir():
                         self.assertEqual(wav.stat().st_mode & 0o777, 0o600)
                         with wave.open(str(wav)) as audio:

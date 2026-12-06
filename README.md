@@ -41,7 +41,22 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -shared -fPIC -pthread \
 
 Install as above, including the built `voipy_record.so`, and reload the plugin when no call is active. Rebuild the module if you upgrade Baresip or libre. Calls work without the module, but recording does not.
 
-Once connected, press **Record call** in the Dialer. Press **Stop recording** to save without hanging up, or end the call to save automatically. Each take goes into a separate private folder under `~/Downloads/voipy-recordings` (or your configured XDG Downloads folder). `local.wav` contains the outgoing call audio and `remote.wav` the incoming audio. No audio is recorded before you press **Record call**. Get any required consent before recording.
+Once connected, press **Record call** in the Dialer. Press **Stop recording** to save without hanging up, or end the call to save automatically. Each take goes into a separate private folder under `~/Downloads/voipy-recordings` (or your configured XDG Downloads folder). The folder and both WAV filenames include the local recording start date and time and the other party’s phone number (or `unknown-number` for nonnumeric SIP addresses). For example, `2026-12-06_11-23-45_+12025550142_abcd1234/` contains files ending in `_local.wav` (outgoing audio) and `_remote.wav` (incoming audio). The final suffix keeps takes unique. Existing recordings with `local.wav` and `remote.wav` still work. No audio is recorded before you press **Record call**. Get any required consent before recording.
+
+## Transcribe a recording
+
+Open **Text**, find a finished recording, and press **Whisper Small**. Transcription runs in the background, on your machine, and saves `transcript.txt` next to the WAVs. The transcript separates **You** from **Other caller** and includes track-relative timestamps for the local backend. Re-running transcription replaces the previous text only if the new run succeeds. The latest 20 recordings are listed; nothing runs automatically.
+
+For local transcription install `whisper-cli` from whisper.cpp and `ffmpeg` (on Arch/CachyOS: `sudo pacman -S whisper-cpp ffmpeg`). Download the multilingual Whisper Small model (about 488 MB):
+
+```sh
+models="${XDG_DATA_HOME:-$HOME/.local/share}/whisper.cpp/models"
+mkdir -p "$models"
+curl -fL https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin \
+  -o "$models/ggml-small.bin.part" && mv "$models/ggml-small.bin.part" "$models/ggml-small.bin"
+```
+
+To use a service instead, install `curl` and save an **API base URL** such as `https://api.openai.com/v1`, the service’s audio transcription model (default `whisper-1`), and an API key if required. The server must support multipart `POST /audio/transcriptions` relative to the base URL and return JSON with a `text` field. HTTPS is required except for localhost. **Use API… → Upload & transcribe** sends each available audio track to that server separately; check consent, provider retention, upload limits, and possible charges first. API output is plain text per speaker, without timestamps. The optional key is stored in an owner-only file, not a keyring; changing the URL does not reuse an old key.
 
 ## Open `tel:` links
 

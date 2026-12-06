@@ -14,6 +14,8 @@ from pathlib import Path
 
 from gi.repository import Gio, GLib
 
+from transcribe import DEFAULTS, TAKE, TRACKS, api_settings, phone_number, tracks
+
 BUS = "com.github.Baresip"
 PLUGIN_DIR = Path(__file__).resolve().parent
 RECORD_MODULE = "voipy_record.so"
@@ -109,6 +111,13 @@ class Bridge:
         self.detail = ""
         self.call = {}
         self.recording = None
+        self.transcription_config = directory / "transcription.json"
+        self.transcription = {**DEFAULTS, **load_json(self.transcription_config, {})}
+        self.transcript_process = None
+        self.transcript_take = None
+        self.transcript_status = ""
+        self.transcript_error = False
+        self.recording_root = recordings_directory()
         self.notice = ""
         self.ack = ""
         self.last_output = ""
@@ -116,9 +125,14 @@ class Bridge:
 
     def publish(self):
         public_profile = {k: v for k, v in self.profile.items() if k != "password"}
+        public_api = {k: self.transcription[k] for k in ("endpoint", "model")}
+        public_api["hasKey"] = bool(self.transcription["key"])
         output = json.dumps(dict(status=self.state, detail=self.detail, profile=public_profile,
                                  call=self.call, history=self.history, ack=self.ack,
-                                 ready=bool(self.owner), notice=self.notice))
+                                 ready=bool(self.owner), notice=self.notice,
+                                 recordings=self.list_recordings(), transcription=public_api,
+                                 transcribing=self.transcript_take, transcriptStatus=self.transcript_status,
+                                 transcriptError=self.transcript_error))
         now = time.monotonic()
         if output != self.last_output or now - self.last_publish >= 3:
             print(output, flush=True)
@@ -270,10 +284,12 @@ ctrl_dbus_use session
     def start_recording(self):
         if not (PLUGIN_DIR / RECORD_MODULE).is_file():
             raise ValueError("Recording module is not installed. See the Voipy README.")
-        parent = recordings_directory()
+        parent = self.recording_root
         try:
             parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            path = Path(tempfile.mkdtemp(prefix=time.strftime("%Y-%m-%d_%H-%M-%S_"), dir=parent))
+            timestamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+            number = phone_number(self.call["target"])
+            path = Path(tempfile.mkdtemp(prefix=f"{timestamp}_{number}_", dir=parent))
         except OSError as exc:
             raise ValueError("Could not create a folder in Downloads/voipy-recordings.") from exc
         try:
@@ -311,6 +327,13 @@ ctrl_dbus_use session
         if result in ("saved", "partial"):
             prefix = "Recording saved" if result == "saved" else "Partial recording saved"
             self.notice = f"{prefix}: {path.parent.name}/{path.name}"
+            for name, _ in TRACKS:
+                try:
+                    (path / name).rename(path / f"{path.name}_{name}")
+                except FileNotFoundError:
+                    pass  # A partial recording may only have one track.
+                except OSError:
+                    self.detail = "Audio saved, but a WAV filename could not be updated."
         elif result in ("empty", "error"):
             try:
                 path.rmdir()
@@ -319,6 +342,52 @@ ctrl_dbus_use session
             self.detail = "No call audio could be saved."
         else:
             self.detail = "Could not confirm that the recording finished. Check Downloads/voipy-recordings."
+
+    def list_recordings(self):
+        try:
+            folders = sorted(self.recording_root.iterdir(), reverse=True)
+        except OSError:
+            return []
+        result = []
+        for folder in folders:
+            take = TAKE.fullmatch(folder.name)
+            if folder != self.recording and take and tracks(folder):
+                result.append(dict(id=folder.name, number=take["number"],
+                                   transcript=(folder / "transcript.txt").is_file()))
+                if len(result) == 20:
+                    break
+        return result
+
+    def start_transcript(self, request):
+        if self.transcript_process is not None:
+            raise ValueError("A transcription is already running.")
+        identity, backend = request["take"], request["backend"]
+        if not TAKE.fullmatch(identity) or backend not in ("local", "api"):
+            raise ValueError("Choose a saved recording and transcription method.")
+        folder = self.recording_root / identity
+        if folder == self.recording or not tracks(folder):
+            raise ValueError("That recording is not available.")
+        if backend == "api" and (not self.transcription["endpoint"] or
+                                 request.get("confirmedEndpoint") != self.transcription["endpoint"]):
+            raise ValueError("Configure the API and confirm the upload first.")
+        self.transcript_process = subprocess.Popen(
+            [sys.executable, "-B", str(PLUGIN_DIR / "transcribe.py"), str(folder), backend,
+             str(self.transcription_config)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+        self.transcript_take = identity
+        self.transcript_status = "Transcribing locally…" if backend == "local" else "Transcribing via API…"
+        self.transcript_error = False
+
+    def poll_transcript(self):
+        job = self.transcript_process
+        if job is None or job.poll() is None:
+            return
+        output, _ = job.communicate()
+        self.transcript_error = job.returncode != 0
+        self.transcript_status = (output.strip() or "Transcription failed.") if self.transcript_error else (
+            f"Saved: {self.transcript_take}/transcript.txt")
+        self.transcript_process = self.transcript_take = None
+        self.publish()
 
     def perform(self, request):
         action = request["action"]
@@ -334,6 +403,22 @@ ctrl_dbus_use session
                 self.profile = profile
             if self.profile:
                 self.start_sip()
+        elif action == "save_transcription":
+            if self.transcript_process is not None:
+                raise ValueError("Wait for the current transcription to finish.")
+            options = request["settings"]
+            key = options["key"]
+            if options.get("clearKey"):
+                key = ""
+            elif not key and options["endpoint"].strip().rstrip("/") == self.transcription["endpoint"]:
+                key = self.transcription["key"]
+            settings = api_settings(dict(endpoint=options["endpoint"], model=options["model"], key=key))
+            atomic_write(self.transcription_config, json.dumps(settings))
+            self.transcription = settings
+            self.transcript_status = "Transcription settings saved."
+            self.transcript_error = False
+        elif action == "transcribe":
+            self.start_transcript(request)
         elif action == "clear":
             self.history = []
             self.save_history()
@@ -375,6 +460,7 @@ ctrl_dbus_use session
             raise ValueError("Unknown phone action.")
 
     def poll(self):
+        self.poll_transcript()
         if self.sip_process is not None and (self.sip_process.poll() is not None or
                 (not self.owner and time.monotonic() > self.start_deadline)):
             self.fail_start()
@@ -415,6 +501,17 @@ ctrl_dbus_use session
             self.loop.run()
         finally:
             self.mailbox.unlink(missing_ok=True)
+            if self.transcript_process is not None:
+                job = self.transcript_process
+                try:
+                    os.killpg(job.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    job.communicate(timeout=2)
+                except subprocess.TimeoutExpired:
+                    os.killpg(job.pid, signal.SIGKILL)
+                    job.communicate()
             self.stop_sip()
 
 
