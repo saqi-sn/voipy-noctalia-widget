@@ -204,6 +204,15 @@ ctrl_dbus_use session
                             self.assertGreater(len(set(audio.readframes(audio.getnframes()))), 2)
                 self.assertEqual(len(list(recordings.iterdir())), 2)
                 ended = state
+                transcript = "You\n\nHello there.\n"
+                (folder / "transcript.txt").write_text(transcript)
+                request("preview", "preview_transcript", take=folder.name)
+                preview = wait_state(lambda state: state["ack"] == "preview")
+                self.assertEqual(preview["transcriptPreview"], dict(id=folder.name, text=transcript, truncated=False))
+                request("invalid-preview", "preview_transcript", take="../")
+                invalid = wait_state(lambda state: state["ack"] == "invalid-preview")
+                self.assertIsNone(invalid["transcriptPreview"])
+                self.assertIn("Choose a saved recording", invalid["detail"])
             else:
                 request("5", "hangup", callId=calling["call"]["id"])
                 ended = wait_state(lambda state: state["ack"] == "5" and not state["call"])

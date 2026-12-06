@@ -45,7 +45,7 @@ Once connected, press **Record call** in the Dialer. Press **Stop recording** to
 
 ## Transcribe a recording
 
-Open **Text**, find a finished recording, and press **Whisper Small**. Transcription runs in the background, on your machine, and saves `transcript.txt` next to the WAVs. The transcript separates **You** from **Other caller** and includes track-relative timestamps for the local backend. Re-running transcription replaces the previous text only if the new run succeeds. The latest 20 recordings are listed; nothing runs automatically.
+Open **Text**, find a finished recording, and press **Whisper Small**. Transcription runs in the background, on your machine, and saves `transcript.txt` next to the WAVs. The transcript separates **You** from **Other caller** and includes track-relative timestamps for the local backend. Re-running transcription replaces the previous text only if the new run succeeds. The latest 20 recordings are listed; nothing runs automatically. Use **Show text** to expand an inline preview or **Open transcript** to read the full file in your default text editor.
 
 For local transcription install `whisper-cli` from whisper.cpp and `ffmpeg` (on Arch/CachyOS: `sudo pacman -S whisper-cpp ffmpeg`). Download the multilingual Whisper Small model (about 488 MB):
 

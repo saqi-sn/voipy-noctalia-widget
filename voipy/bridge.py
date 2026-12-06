@@ -117,6 +117,7 @@ class Bridge:
         self.transcript_take = None
         self.transcript_status = ""
         self.transcript_error = False
+        self.transcript_preview = None
         self.recording_root = recordings_directory()
         self.notice = ""
         self.ack = ""
@@ -132,7 +133,7 @@ class Bridge:
                                  ready=bool(self.owner), notice=self.notice,
                                  recordings=self.list_recordings(), transcription=public_api,
                                  transcribing=self.transcript_take, transcriptStatus=self.transcript_status,
-                                 transcriptError=self.transcript_error))
+                                 transcriptError=self.transcript_error, transcriptPreview=self.transcript_preview))
         now = time.monotonic()
         if output != self.last_output or now - self.last_publish >= 3:
             print(output, flush=True)
@@ -358,6 +359,24 @@ ctrl_dbus_use session
                     break
         return result
 
+    def view_transcript(self, identity, *, external):
+        if not TAKE.fullmatch(identity):
+            raise ValueError("Choose a saved recording.")
+        folder = self.recording_root / identity
+        path = folder / "transcript.txt"
+        if folder == self.recording or not tracks(folder) or path.is_symlink() or not path.is_file():
+            raise ValueError("That transcript is no longer available.")
+        try:
+            if external:
+                Gio.AppInfo.launch_default_for_uri(path.absolute().as_uri(), None)
+            else:
+                limit = 4000
+                with path.open(encoding="utf-8", errors="replace") as stream:
+                    text = stream.read(limit + 1)
+                self.transcript_preview = dict(id=identity, text=text[:limit], truncated=len(text) > limit)
+        except (OSError, GLib.Error) as exc:
+            raise ValueError("Could not open the transcript.") from exc
+
     def start_transcript(self, request):
         if self.transcript_process is not None:
             raise ValueError("A transcription is already running.")
@@ -386,6 +405,8 @@ ctrl_dbus_use session
         self.transcript_error = job.returncode != 0
         self.transcript_status = (output.strip() or "Transcription failed.") if self.transcript_error else (
             f"Saved: {self.transcript_take}/transcript.txt")
+        if not self.transcript_error and (self.transcript_preview or {}).get("id") == self.transcript_take:
+            self.transcript_preview = None
         self.transcript_process = self.transcript_take = None
         self.publish()
 
@@ -419,6 +440,10 @@ ctrl_dbus_use session
             self.transcript_error = False
         elif action == "transcribe":
             self.start_transcript(request)
+        elif action in ("preview_transcript", "open_transcript"):
+            if action == "preview_transcript":
+                self.transcript_preview = None
+            self.view_transcript(request["take"], external=action == "open_transcript")
         elif action == "clear":
             self.history = []
             self.save_history()

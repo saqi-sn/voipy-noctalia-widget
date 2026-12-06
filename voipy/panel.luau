@@ -10,6 +10,7 @@ local confirmingClear = false
 local confirmUpload
 local transcriptionDraft = {}
 local showApiSettings = false
+local expandedTranscript
 local render
 
 local function send(action, fields)
@@ -35,6 +36,7 @@ local function selectTab(value)
     tab = value
     confirmingClear = false
     confirmUpload = nil
+    expandedTranscript = nil
     if value == "Text" then
         showApiSettings = false
         local settings = state.transcription or {}
@@ -204,6 +206,7 @@ local function transcripts(busy)
         for _, take in ipairs(state.recordings or {}) do
             local function request(backend)
                 confirmUpload = nil
+                expandedTranscript = nil
                 send("transcribe", { take = take.id, backend = backend,
                     confirmedEndpoint = backend == "api" and settings.endpoint or nil })
                 render()
@@ -230,6 +233,34 @@ local function transcripts(busy)
                     button("Use API…", function() confirmUpload = take.id; render() end,
                         { enabled = not busy and not running and (settings.endpoint or "") ~= "" }),
                 }))
+            end
+            if take.transcript then
+                local expanded = expandedTranscript == take.id
+                table.insert(children, ui.row({ gap = 6 }, {
+                    button(expanded and "Hide text" or "Show text", function()
+                        expandedTranscript = nil
+                        if not expanded then
+                            expandedTranscript = take.id
+                            send("preview_transcript", { take = take.id })
+                        end
+                        render()
+                    end, { glyph = expanded and "chevron-up" or "chevron-down", enabled = not busy }),
+                    button("Open transcript", function()
+                        send("open_transcript", { take = take.id })
+                    end, { enabled = not busy }),
+                }))
+                if expanded then
+                    local preview = state.transcriptPreview or {}
+                    if preview.id == take.id then
+                        table.insert(children, ui.label({ text = preview.text ~= "" and preview.text or "Transcript is empty.",
+                            fontSize = 12, maxLines = 400, color = "on_surface" }))
+                        if preview.truncated then
+                            table.insert(children, label("Open the file to read the rest.", 11, "on_surface_variant"))
+                        end
+                    elseif busy then
+                        table.insert(children, label("Loading transcript…", 11, "on_surface_variant"))
+                    end
+                end
             end
             table.insert(rows, ui.column({ key = take.id, gap = 4, padding = 7, radius = 8, fill = "surface_container" }, children))
         end
